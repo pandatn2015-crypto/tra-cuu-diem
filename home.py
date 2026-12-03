@@ -300,7 +300,7 @@ def clean(value):
 
 
 # =====================================================
-# MODULE MINIAI (TỰ HỌC & KIỂM DUYỆT NỘI DUNG)
+# MODULE MINIAI (CHỈ ĐỌC DỮ LIỆU JSON DO ADMIN CUNG CẤP)
 # =====================================================
 
 SENSITIVE_KEYWORDS = [
@@ -323,37 +323,28 @@ DEFAULT_KNOWLEDGE = {
 }
 
 
-def load_ai_knowledge():
+@st.cache_data(show_spinner=False)
+def load_ai_knowledge(file_mtime: float = 0.0):
+    """Chỉ đọc dữ liệu từ file ai_knowledge.json do quản trị viên tự thêm vào."""
+    merged = DEFAULT_KNOWLEDGE.copy()
     if KNOWLEDGE_FILE.exists():
         try:
             with open(KNOWLEDGE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                # Gộp kiến thức mặc định và kiến thức đã học
-                merged = DEFAULT_KNOWLEDGE.copy()
-                merged.update(data)
-                return merged
+                if isinstance(data, dict):
+                    for k, v in data.items():
+                        merged[norm(k)] = str(v).strip()
+                elif isinstance(data, list):
+                    for item in data:
+                        if isinstance(item, dict) and "question" in item and "answer" in item:
+                            merged[norm(item["question"])] = str(item["answer"]).strip()
         except Exception:
-            return DEFAULT_KNOWLEDGE.copy()
-    return DEFAULT_KNOWLEDGE.copy()
-
-
-def save_ai_knowledge(knowledge_dict):
-    try:
-        # Chỉ lưu phần kiến thức mới học thêm để file gọn nhẹ
-        learned_only = {
-            k: v for k, v in knowledge_dict.items()
-            if k not in DEFAULT_KNOWLEDGE or DEFAULT_KNOWLEDGE[k] != v
-        }
-        with open(KNOWLEDGE_FILE, "w", encoding="utf-8") as f:
-            json.dump(learned_only, f, ensure_ascii=False, indent=2)
-        return True
-    except Exception:
-        return False
+            pass
+    return merged
 
 
 def contains_sensitive_content(text: str) -> bool:
     normalized = norm(text)
-    # Kiểm tra từ khóa nhạy cảm theo ranh giới từ hoặc cụm từ
     for bad_word in SENSITIVE_KEYWORDS:
         pattern = r"(?:^|\W)" + re.escape(bad_word) + r"(?:$|\W)"
         if re.search(pattern, normalized):
@@ -365,14 +356,13 @@ def analyze_student_scores(matches):
     """Phân tích nhanh kết quả nếu người dùng đang tra cứu một học sinh cụ thể."""
     if not matches:
         return None
-    
+
     student_name = matches[0]["Họ và tên"]
     subject_avgs = {}
-    
+
     for rec in matches:
         subj = rec["Môn học"]
         scores = rec["Điểm"]
-        # Tìm cột điểm trung bình hoặc cuối kỳ
         for k, v in scores.items():
             k_norm = norm(k)
             if "đtb" in k_norm or "trung bình" in k_norm or "cuối kỳ" in k_norm:
@@ -403,40 +393,12 @@ def get_ai_response(user_input: str, current_matches=None) -> str:
     if contains_sensitive_content(user_input):
         return (
             "🚫 **Cảnh báo:** Nội dung của bạn chứa từ ngữ không phù hợp với môi trường học đường. "
-            "MiniAI xin phép từ chối trả lời và không tiếp thu nội dung này."
+            "MiniAI xin phép từ chối trả lời."
         )
 
-    cleaned_input = user_input.strip()
+    q_norm = norm(user_input)
 
-    # 2. Cơ chế tự học: Cú pháp "Dạy: Câu hỏi | Câu trả lời"
-    if norm(cleaned_input).startswith("dạy:") or norm(cleaned_input).startswith("day:"):
-        content = cleaned_input.split(":", 1)[1].strip()
-        if "|" not in content:
-            return (
-                "⚠️ Sai cú pháp dạy học. Để dạy cho MiniAI, bạn hãy nhập theo mẫu:\n\n"
-                "`Dạy: Câu hỏi | Câu trả lời`\n\n"
-                "*Ví dụ: `Dạy: Lịch thi học kỳ 1 khi nào? | Lịch thi dự kiến vào tuần 18.`*"
-            )
-        
-        q_part, a_part = content.split("|", 1)
-        q_norm = norm(q_part)
-        a_clean = a_part.strip()
-
-        if len(q_norm) < 3 or len(a_clean) < 3:
-            return "⚠️ Câu hỏi hoặc câu trả lời quá ngắn. Vui lòng nhập nội dung rõ ràng hơn."
-
-        if contains_sensitive_content(q_norm) or contains_sensitive_content(a_clean):
-            return "🚫 Nội dung dạy học vi phạm quy tắc ngôn từ học đường nên đã bị chặn!"
-
-        kb = load_ai_knowledge()
-        kb[q_norm] = a_clean
-        if save_ai_knowledge(kb):
-            return f"✅ **Đã ghi nhớ kiến thức mới!**\n- **Khi hỏi:** *{q_part.strip()}*\n- **Tôi sẽ trả lời:** *{a_clean}*"
-        else:
-            return "❌ Có lỗi xảy ra khi lưu dữ liệu học tập vào bộ nhớ."
-
-    # 3. Kiểm tra yêu cầu phân tích điểm của học sinh đang tra cứu
-    q_norm = norm(cleaned_input)
+    # 2. Kiểm tra yêu cầu phân tích điểm của học sinh đang tra cứu
     if any(kw in q_norm for kw in ["nhận xét", "phân tích", "điểm của em", "điểm của tôi", "môn nào cao", "học lực"]):
         if current_matches:
             analysis = analyze_student_scores(current_matches)
@@ -445,8 +407,9 @@ def get_ai_response(user_input: str, current_matches=None) -> str:
         else:
             return "💡 Bạn hãy nhập **Mã định danh** ở khung tra cứu phía trên trước, sau đó hỏi lại để tôi phân tích bảng điểm nhé!"
 
-    # 4. Tìm kiếm trong kho kiến thức (Khớp chính xác hoặc tương đồng)
-    kb = load_ai_knowledge()
+    # 3. Tìm kiếm trong kho kiến thức JSON có sẵn
+    kb_mtime = KNOWLEDGE_FILE.stat().st_mtime if KNOWLEDGE_FILE.exists() else 0.0
+    kb = load_ai_knowledge(kb_mtime)
 
     # Khớp chứa từ khóa
     for k, v in kb.items():
@@ -465,11 +428,11 @@ def get_ai_response(user_input: str, current_matches=None) -> str:
     if best_score >= 0.65 and best_match_key:
         return kb[best_match_key]
 
-    # 5. Nếu chưa biết -> Gợi ý người dùng dạy cho AI
+    # 4. Nếu chưa có trong JSON
     return (
-        "🤔 Xin lỗi, hiện tại tôi chưa có thông tin về câu hỏi này.\n\n"
-        "💡 **Bạn có thể dạy cho tôi biết câu trả lời bằng cách gõ theo cú pháp:**\n"
-        f"`Dạy: {cleaned_input} | [Nhập câu trả lời đúng tại đây]`"
+        "🤔 Xin lỗi, hiện tại tôi chưa có dữ liệu về câu hỏi này.\n\n"
+        "Bạn có thể hỏi về **cách tra cứu điểm, cách tính điểm trung bình, thông tin trường** "
+        "hoặc liên hệ **Giáo viên chủ nhiệm** để được hỗ trợ trực tiếp."
     )
 
 
@@ -1137,8 +1100,7 @@ if "ai_messages" not in st.session_state:
             "role": "assistant",
             "content": (
                 "Xin chào! Tôi là **MiniAI** của Trường THCS Lý Tự Trọng. "
-                "Bạn có thể chọn nhanh câu hỏi bên dưới hoặc nhập câu hỏi của riêng mình.\n\n"
-                "💡 *Mẹo: Bạn có thể dạy kiến thức mới cho tôi bằng cú pháp:* `Dạy: Câu hỏi | Câu trả lời`"
+                "Bạn có thể chọn nhanh câu hỏi bên dưới hoặc nhập câu hỏi cần giải đáp về tra cứu điểm và thông tin nhà trường."
             )
         }
     ]
@@ -1174,7 +1136,7 @@ with st.form(key="mini_ai_form", clear_on_submit=True):
     with in_col1:
         user_text = st.text_input(
             "Nhập câu hỏi cho MiniAI",
-            placeholder="Ví dụ: Cách tính điểm trung bình? hoặc Dạy: Câu hỏi | Câu trả lời",
+            placeholder="Ví dụ: Cách tính điểm trung bình? hoặc Địa chỉ trường ở đâu?",
             label_visibility="collapsed"
         )
     with in_col2:
