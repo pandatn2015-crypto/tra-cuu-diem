@@ -1,6 +1,8 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import pandas as pd
 from pathlib import Path
+import os
 import re
 import io
 import html
@@ -318,6 +320,14 @@ def clean(value):
     return str(value).strip()
 
 
+def norm_id(value):
+    """Chuẩn hóa mã định danh: bỏ khoảng trắng thừa và giữ đủ 12 chữ số nếu là dãy số."""
+    s = re.sub(r"\s+", "", clean(value)).casefold()
+    if s.isdigit() and len(s) < 12:
+        return s.zfill(12)
+    return s
+
+
 # =====================================================
 # MODULE MINIAI
 # =====================================================
@@ -628,6 +638,87 @@ with st.sidebar:
             st.rerun()
 
         st.markdown("---")
+        st.markdown("### 📤 UP NHANH FILE EXCEL LỚP")
+
+        uploaded_files = st.file_uploader(
+            "Chọn file Excel (.xlsx)",
+            type=["xlsx"],
+            accept_multiple_files=True,
+            key="admin_excel_uploader",
+            help="Ví dụ: 6A1.xlsx, 7A2.xlsx... Tên file sẽ là tên lớp."
+        )
+
+        if uploaded_files:
+            if st.button("⬆️ LƯU & CẬP NHẬT NGAY", use_container_width=True):
+                saved_count = 0
+                upload_errors = []
+
+                for up_file in uploaded_files:
+                    safe_name = os.path.basename(up_file.name).strip()
+                    if not safe_name.lower().endswith(".xlsx") or safe_name.startswith("~$"):
+                        upload_errors.append(f"Bỏ qua file không hợp lệ: {safe_name}")
+                        continue
+
+                    target_path = (ROOT / safe_name).resolve()
+                    if target_path.parent != ROOT.resolve():
+                        upload_errors.append(f"Tên file không hợp lệ: {safe_name}")
+                        continue
+
+                    try:
+                        with open(target_path, "wb") as f:
+                            f.write(up_file.getbuffer())
+                        saved_count += 1
+                    except Exception as e:
+                        upload_errors.append(f"{safe_name}: {e}")
+
+                for err in upload_errors:
+                    st.error(err)
+
+                if saved_count > 0:
+                    st.cache_data.clear()
+                    st.toast(f"Đã tải lên {saved_count} file Excel!", icon="✅")
+                    st.rerun()
+
+        st.markdown("---")
+        st.markdown("### 🗑️ XÓA NHANH FILE EXCEL LỚP")
+
+        current_excel_files = sorted(
+            p.name for p in ROOT.glob("*.xlsx")
+            if not p.name.startswith("~$")
+            and not p.name.startswith("ket_qua_")
+        )
+
+        if current_excel_files:
+            files_to_delete = st.multiselect(
+                "Chọn file cần xóa:",
+                options=current_excel_files,
+                key="admin_excel_delete_select"
+            )
+            confirm_delete = st.checkbox(
+                "Xác nhận xóa vĩnh viễn các file đã chọn",
+                key="admin_confirm_delete"
+            )
+
+            if st.button("🗑️ XÓA FILE ĐÃ CHỌN", use_container_width=True):
+                if not files_to_delete:
+                    st.warning("Bạn chưa chọn file nào để xóa.")
+                elif not confirm_delete:
+                    st.warning("Vui lòng tích vào ô xác nhận trước khi xóa.")
+                else:
+                    deleted_count = 0
+                    for fname in files_to_delete:
+                        target_path = (ROOT / os.path.basename(fname)).resolve()
+                        if target_path.parent == ROOT.resolve() and target_path.exists():
+                            target_path.unlink()
+                            deleted_count += 1
+
+                    st.cache_data.clear()
+                    st.toast(f"Đã xóa {deleted_count} file Excel!", icon="🗑️")
+                    st.rerun()
+        else:
+            st.caption("Hiện chưa có file Excel lớp nào trong thư mục.")
+
+        st.markdown("---")
         st.markdown("### 🚧 TRẠNG THÁI TRA CỨU")
 
         # 2. Chức năng bật/tắt thông báo đang cập nhật điểm
@@ -681,33 +772,32 @@ files = sorted(
     and not p.name.startswith("ket_qua_")
 )
 
-if not files:
-    st.warning(
-        "Chưa tìm thấy file Excel. "
-        "Hãy tải các file lớp như 6A1.xlsx, 6A2.xlsx "
-        "lên cùng cấp với home.py."
+no_files_mode = len(files) == 0
+records = []
+errors = []
+
+if not no_files_mode:
+    file_paths = tuple(str(p) for p in files)
+    file_mtimes = tuple(p.stat().st_mtime for p in files)
+
+    with st.spinner("⏳ Đang tải dữ liệu điểm học sinh..."):
+        records, errors = load_all_data(file_paths, file_mtimes)
+
+    if errors and st.session_state.is_admin:
+        with st.expander("⚠️ Các file gặp lỗi khi đọc (Chỉ Admin thấy)"):
+            for err in errors:
+                st.warning(err)
+
+total_students = len(set(norm_id(x["Mã định danh"]) for x in records)) if records else 0
+show_updating_banner = is_updating or no_files_mode
+
+if no_files_mode and not is_updating:
+    effective_updating_msg = (
+        "Nhà trường đang chuẩn bị và cập nhật bảng điểm các lớp lên hệ thống. "
+        "Quý phụ huynh và các em vui lòng quay lại sau ít phút nhé!"
     )
-    st.stop()
-
-file_paths = tuple(str(p) for p in files)
-file_mtimes = tuple(p.stat().st_mtime for p in files)
-
-with st.spinner("⏳ Đang tải dữ liệu điểm học sinh..."):
-    records, errors = load_all_data(file_paths, file_mtimes)
-
-if errors and st.session_state.is_admin:
-    with st.expander("⚠️ Các file gặp lỗi khi đọc (Chỉ Admin thấy)"):
-        for err in errors:
-            st.warning(err)
-
-if not records:
-    st.error(
-        "Không tìm thấy dữ liệu học sinh. "
-        "Vui lòng kiểm tra cột Mã định danh Bộ GD&ĐT."
-    )
-    st.stop()
-
-total_students = len(set(norm(x["Mã định danh"]) for x in records))
+else:
+    effective_updating_msg = updating_msg
 
 
 # =====================================================
@@ -776,8 +866,8 @@ with col3:
 
 matches = []
 
-if is_updating:
-    safe_updating_msg = html.escape(updating_msg).replace("\n", "<br>")
+if show_updating_banner:
+    safe_updating_msg = html.escape(effective_updating_msg).replace("\n", "<br>")
     st.markdown(
         f"""
         <div class="maintenance-banner">
@@ -789,7 +879,10 @@ if is_updating:
     )
 
     if st.session_state.is_admin:
-        st.info("ℹ️ **Ghi chú dành cho Admin:** Chế độ đang cập nhật điểm đang BẬT. Học sinh hiện chỉ thấy thông báo trên và tạm thời không tra cứu được điểm cho đến khi bạn tắt chế độ này ở thanh bên trái.")
+        if no_files_mode:
+            st.info("ℹ️ **Ghi chú dành cho Admin:** Hiện chưa có file Excel lớp nào trong thư mục nên hệ thống tự động hiển thị thông báo đang cập nhật điểm. Bạn hãy tải file Excel lên ở thanh bên trái để mở tra cứu.")
+        else:
+            st.info("ℹ️ **Ghi chú dành cho Admin:** Chế độ đang cập nhật điểm đang BẬT. Học sinh hiện chỉ thấy thông báo trên và tạm thời không tra cứu được điểm cho đến khi bạn tắt chế độ này ở thanh bên trái.")
 
 else:
     st.markdown(
@@ -804,9 +897,10 @@ else:
     ).strip()
 
     if query:
+        target_id = norm_id(query)
         matches = [
             r for r in records
-            if norm(r["Mã định danh"]) == norm(query)
+            if norm_id(r["Mã định danh"]) == target_id
         ]
 
         if not matches:
@@ -993,6 +1087,21 @@ with chat_container:
     for msg in st.session_state.ai_messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
+
+    if len(st.session_state.ai_messages) > 1:
+        components.html(
+            """
+            <script>
+            const containers = window.parent.document.querySelectorAll('[data-testid="stVerticalBlockBorderWrapper"]');
+            containers.forEach(c => {
+                if (c.scrollHeight > c.clientHeight) {
+                    c.scrollTop = c.scrollHeight;
+                }
+            });
+            </script>
+            """,
+            height=0,
+        )
 
 with st.form(key="mini_ai_form", clear_on_submit=True):
     in_col1, in_col2 = st.columns([5, 1])
