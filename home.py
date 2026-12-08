@@ -8,6 +8,8 @@ import io
 import html
 import json
 from difflib import SequenceMatcher
+import requests
+import base64
 
 # =====================================================
 # CẤU HÌNH TRANG & HỆ THỐNG
@@ -29,6 +31,241 @@ try:
     ADMIN_PASSWORD = st.secrets["ADMIN_PASSWORD"]
 except Exception:
     ADMIN_PASSWORD = "admin123"
+
+
+# =====================================================
+# CẤU HÌNH VÀ HÀM LÀM VIỆC VỚI GITHUB
+# =====================================================
+
+def get_secret(name, default=""):
+    """Đọc cấu hình từ Streamlit Secrets."""
+    try:
+        return str(st.secrets.get(name, default)).strip()
+    except Exception:
+        return default
+
+
+GITHUB_TOKEN = get_secret("GITHUB_TOKEN")
+GITHUB_REPO = get_secret("GITHUB_REPO")       # dạng: username/repository
+GITHUB_BRANCH = get_secret("GITHUB_BRANCH", "main") or "main"
+GITHUB_DATA_DIR = get_secret("GITHUB_DATA_DIR").strip("/")
+
+
+def github_is_configured():
+    return bool(GITHUB_TOKEN and GITHUB_REPO)
+
+
+def github_headers():
+    if not github_is_configured():
+        raise RuntimeError(
+            "Chưa cấu hình GITHUB_TOKEN và GITHUB_REPO trong Streamlit Secrets."
+        )
+
+    return {
+        "Authorization": f"Bearer {GITHUB_TOKEN}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28"
+    }
+
+
+def github_file_path(filename):
+    """Tạo đường dẫn file trong repository, không cho phép đi ra ngoài thư mục."""
+    safe_name = os.path.basename(str(filename)).strip()
+    if not safe_name or safe_name != str(filename).strip():
+        raise ValueError("Tên file không hợp lệ.")
+
+    if not safe_name.lower().endswith(".xlsx") or safe_name.startswith("~$"):
+        raise ValueError("Chỉ chấp nhận file Excel .xlsx hợp lệ.")
+
+    parts = [p for p in [GITHUB_DATA_DIR, safe_name] if p]
+    return "/".join(parts)
+
+
+def github_api_url(path=""):
+    base = f"https://api.github.com/repos/{GITHUB_REPO}"
+    return f"{base}/{path}" if path else base
+
+
+def github_request_error(response):
+    """Thông báo lỗi dễ hiểu từ GitHub API."""
+    try:
+        detail = response.json().get("message", response.text)
+    except Exception:
+        detail = response.text
+
+    if response.status_code == 401:
+        return "GitHub Token không hợp lệ hoặc đã hết hạn (401)."
+    if response.status_code == 403:
+        return (
+            "GitHub từ chối quyền truy cập (403). Kiểm tra quyền Contents "
+            "Read and write, quyền truy cập repository và giới hạn API."
+        )
+    if response.status_code == 404:
+        return (
+            "Không tìm thấy repository/nhánh/thư mục hoặc token chưa được "
+            "cấp quyền truy cập (404)."
+        )
+    if response.status_code == 409:
+        return "Repository đang có thay đổi xung đột. Hãy tải lại danh sách rồi thử lại."
+    if response.status_code == 422:
+        return f"GitHub không chấp nhận dữ liệu (422): {detail}"
+    return f"GitHub API lỗi HTTP {response.status_code}: {detail}"
+
+
+def github_list_excel_files():
+    """Lấy danh sách file Excel trực tiếp từ GitHub."""
+    folder = GITHUB_DATA_DIR
+    path = f"contents/{folder}" if folder else "contents"
+    url = github_api_url(path)
+
+    response = requests.get(
+        url,
+        headers=github_headers(),
+        params={"ref": GITHUB_BRANCH},
+        timeout=30
+    )
+
+    if not response.ok:
+        raise RuntimeError(github_request_error(response))
+
+    items = response.json()
+    if not isinstance(items, list):
+        raise RuntimeError(
+            "Đường dẫn GITHUB_DATA_DIR không phải thư mục. "
+            "Hãy kiểm tra lại cấu hình trong Secrets."
+        )
+
+    return sorted(
+        [
+            item for item in items
+            if item.get("type") == "file"
+            and item.get("name", "").lower().endswith(".xlsx")
+            and not item.get("name", "").startswith(("~$", "ket_qua_"))
+        ],
+        key=lambda x: x["name"].lower()
+    )
+
+
+def github_get_file_info(filename):
+    path = github_file_path(filename)
+    url = github_api_url("contents/" + requests.utils.requote_uri(path))
+
+    response = requests.get(
+        url,
+        headers=github_headers(),
+        params={"ref": GITHUB_BRANCH},
+        timeout=30
+    )
+
+    if response.status_code == 404:
+        return None
+
+    if not response.ok:
+        raise RuntimeError(github_request_error(response))
+
+    return response.json()
+
+
+def github_upload_file(filename, file_bytes):
+    """Tạo mới hoặc cập nhật file Excel trên GitHub."""
+    path = github_file_path(filename)
+    old_file = github_get_file_info(filename)
+
+    payload = {
+        "message": f"Upload/Update {filename}",
+        "content": base64.b64encode(file_bytes).decode("ascii"),
+        "branch": GITHUB_BRANCH
+    }
+
+    if old_file:
+        payload["sha"] = old_file["sha"]
+
+    url = github_api_url("contents/" + requests.utils.requote_uri(path))
+    response = requests.put(
+        url,
+        headers=github_headers(),
+        json=payload,
+        timeout=60
+    )
+
+    if not response.ok:
+        raise RuntimeError(github_request_error(response))
+
+    return response.json()
+
+
+def github_delete_file(filename):
+    """Xóa file Excel trên GitHub bằng SHA hiện tại."""
+    path = github_file_path(filename)
+    old_file = github_get_file_info(filename)
+
+    if not old_file:
+        raise FileNotFoundError(f"Không tìm thấy file {filename} trên GitHub.")
+
+    payload = {
+        "message": f"Delete {filename}",
+        "sha": old_file["sha"],
+        "branch": GITHUB_BRANCH
+    }
+
+    url = github_api_url("contents/" + requests.utils.requote_uri(path))
+    response = requests.delete(
+        url,
+        headers=github_headers(),
+        json=payload,
+        timeout=30
+    )
+
+    if not response.ok:
+        raise RuntimeError(github_request_error(response))
+
+    return True
+
+
+def sync_github_files():
+    """
+    Đồng bộ các file Excel trong thư mục GitHub về thư mục ứng dụng.
+    GitHub là nguồn dữ liệu chính.
+    """
+    remote_files = github_list_excel_files()
+    remote_names = {item["name"] for item in remote_files}
+
+    # Xóa các file Excel cũ ở máy chủ nếu chúng không còn trên GitHub.
+    for local_file in ROOT.glob("*.xlsx"):
+        if (
+            not local_file.name.startswith(("~$", "ket_qua_"))
+            and local_file.name not in remote_names
+        ):
+            local_file.unlink(missing_ok=True)
+
+    # Tải từng file từ GitHub về máy chủ.
+    for item in remote_files:
+        filename = item["name"]
+        file_info = github_get_file_info(filename)
+
+        if not file_info:
+            raise RuntimeError(f"File {filename} biến mất trong lúc đồng bộ.")
+
+        # Dùng API contents để lấy nội dung; hỗ trợ file thông thường.
+        download_url = file_info.get("download_url")
+        if not download_url:
+            raise RuntimeError(f"GitHub không cung cấp đường dẫn tải {filename}.")
+
+        download_response = requests.get(
+            download_url,
+            headers=github_headers(),
+            timeout=60
+        )
+
+        if not download_response.ok:
+            raise RuntimeError(
+                f"Không tải được {filename}: "
+                f"{github_request_error(download_response)}"
+            )
+
+        (ROOT / filename).write_bytes(download_response.content)
+
+    return len(remote_files)
 
 
 def get_maintenance_status() -> dict:
@@ -579,6 +816,18 @@ updating_msg = status_data["message"]
 if "is_admin" not in st.session_state:
     st.session_state.is_admin = False
 
+# Đồng bộ GitHub một lần cho mỗi phiên người dùng.
+# Tránh gọi GitHub API liên tục ở mọi lần Streamlit rerun.
+if "github_sync_done" not in st.session_state:
+    st.session_state.github_sync_done = True
+    st.session_state.github_sync_error = ""
+
+    if github_is_configured():
+        try:
+            sync_github_files()
+        except Exception as e:
+            st.session_state.github_sync_error = str(e)
+
 
 # =====================================================
 # SIDEBAR (CHỈ ADMIN ĐĂNG NHẬP MỚI THẤY QUẢN LÝ DỮ LIỆU)
@@ -632,10 +881,32 @@ with st.sidebar:
         st.success("✅ Đã đăng nhập quyền Admin")
         st.markdown("### ⚙️ QUẢN LÝ DỮ LIỆU")
 
-        # 1. Nút đọc lại dữ liệu (Chỉ Admin thấy)
-        if st.button("🔄 ĐỌC LẠI DỮ LIỆU", use_container_width=True):
-            st.cache_data.clear()
-            st.rerun()
+        # Đồng bộ dữ liệu trực tiếp từ GitHub
+        if not github_is_configured():
+            st.error(
+                "Chưa cấu hình GitHub. Hãy khai báo GITHUB_TOKEN và "
+                "GITHUB_REPO trong Streamlit Secrets."
+            )
+        elif st.session_state.get("github_sync_error"):
+            st.error(
+                "Lỗi đồng bộ GitHub: "
+                + st.session_state.github_sync_error
+            )
+
+        if st.button("🔄 ĐỒNG BỘ / ĐỌC LẠI TỪ GITHUB",
+                     use_container_width=True):
+            if not github_is_configured():
+                st.error("Chưa cấu hình GitHub trong Streamlit Secrets.")
+            else:
+                try:
+                    with st.spinner("Đang đồng bộ dữ liệu từ GitHub..."):
+                        total = sync_github_files()
+                    st.session_state.github_sync_error = ""
+                    st.cache_data.clear()
+                    st.success(f"Đã đồng bộ {total} file Excel từ GitHub.")
+                    st.rerun()
+                except Exception as e:
+                    st.error(f"Đồng bộ thất bại: {e}")
 
         st.markdown("---")
         st.markdown("### 📤 UP NHANH FILE EXCEL LỚP")
@@ -649,74 +920,102 @@ with st.sidebar:
         )
 
         if uploaded_files:
-            if st.button("⬆️ LƯU & CẬP NHẬT NGAY", use_container_width=True):
-                saved_count = 0
-                upload_errors = []
+            if st.button("⬆️ LƯU & CẬP NHẬT NGAY",
+                         use_container_width=True):
+                if not github_is_configured():
+                    st.error("Chưa cấu hình GitHub trong Streamlit Secrets.")
+                else:
+                    saved_count = 0
 
-                for up_file in uploaded_files:
-                    safe_name = os.path.basename(up_file.name).strip()
-                    if not safe_name.lower().endswith(".xlsx") or safe_name.startswith("~$"):
-                        upload_errors.append(f"Bỏ qua file không hợp lệ: {safe_name}")
-                        continue
+                    for up_file in uploaded_files:
+                        safe_name = os.path.basename(up_file.name).strip()
 
-                    target_path = (ROOT / safe_name).resolve()
-                    if target_path.parent != ROOT.resolve():
-                        upload_errors.append(f"Tên file không hợp lệ: {safe_name}")
-                        continue
+                        if (
+                            not safe_name.lower().endswith(".xlsx")
+                            or safe_name.startswith(("~$", "ket_qua_"))
+                        ):
+                            st.error(f"File không hợp lệ: {safe_name}")
+                            continue
 
-                    try:
-                        with open(target_path, "wb") as f:
-                            f.write(up_file.getbuffer())
-                        saved_count += 1
-                    except Exception as e:
-                        upload_errors.append(f"{safe_name}: {e}")
+                        try:
+                            file_bytes = up_file.getvalue()
 
-                for err in upload_errors:
-                    st.error(err)
+                            with st.spinner(
+                                f"Đang tải {safe_name} lên GitHub..."
+                            ):
+                                github_upload_file(safe_name, file_bytes)
 
-                if saved_count > 0:
-                    st.cache_data.clear()
-                    st.toast(f"Đã tải lên {saved_count} file Excel!", icon="✅")
-                    st.rerun()
+                            # Cập nhật bản làm việc trên máy chủ sau khi GitHub thành công.
+                            (ROOT / safe_name).write_bytes(file_bytes)
+                            saved_count += 1
+                            st.success(f"Đã tải {safe_name} lên GitHub.")
+                        except Exception as e:
+                            st.error(f"Không tải được {safe_name}: {e}")
+
+                    if saved_count:
+                        st.cache_data.clear()
+                        st.session_state.github_sync_error = ""
+                        st.rerun()
 
         st.markdown("---")
         st.markdown("### 🗑️ XÓA NHANH FILE EXCEL LỚP")
 
-        current_excel_files = sorted(
-            p.name for p in ROOT.glob("*.xlsx")
-            if not p.name.startswith("~$")
-            and not p.name.startswith("ket_qua_")
-        )
+        # Danh sách file lấy trực tiếp từ GitHub, không lấy theo file cache local.
+        current_excel_files = []
+
+        if github_is_configured():
+            try:
+                current_excel_files = [
+                    item["name"] for item in github_list_excel_files()
+                ]
+            except Exception as e:
+                st.error(f"Không đọc được danh sách file GitHub: {e}")
+        else:
+            st.info("Cần cấu hình GitHub để quản lý file trực tuyến.")
 
         if current_excel_files:
             files_to_delete = st.multiselect(
-                "Chọn file cần xóa:",
+                "Chọn file cần xóa trên GitHub:",
                 options=current_excel_files,
                 key="admin_excel_delete_select"
             )
             confirm_delete = st.checkbox(
-                "Xác nhận xóa vĩnh viễn các file đã chọn",
+                "Xác nhận xóa vĩnh viễn các file đã chọn trên GitHub",
                 key="admin_confirm_delete"
             )
 
-            if st.button("🗑️ XÓA FILE ĐÃ CHỌN", use_container_width=True):
+            if st.button("🗑️ XÓA FILE ĐÃ CHỌN",
+                         use_container_width=True):
                 if not files_to_delete:
-                    st.warning("Bạn chưa chọn file nào để xóa.")
+                    st.warning("Bạn chưa chọn file nào.")
                 elif not confirm_delete:
                     st.warning("Vui lòng tích vào ô xác nhận trước khi xóa.")
+                elif not github_is_configured():
+                    st.error("Chưa cấu hình GitHub trong Streamlit Secrets.")
                 else:
                     deleted_count = 0
-                    for fname in files_to_delete:
-                        target_path = (ROOT / os.path.basename(fname)).resolve()
-                        if target_path.parent == ROOT.resolve() and target_path.exists():
-                            target_path.unlink()
-                            deleted_count += 1
 
-                    st.cache_data.clear()
-                    st.toast(f"Đã xóa {deleted_count} file Excel!", icon="🗑️")
-                    st.rerun()
+                    for fname in files_to_delete:
+                        try:
+                            with st.spinner(
+                                f"Đang xóa {fname} trên GitHub..."
+                            ):
+                                github_delete_file(fname)
+
+                            local_file = ROOT / os.path.basename(fname)
+                            local_file.unlink(missing_ok=True)
+
+                            deleted_count += 1
+                            st.success(f"Đã xóa {fname} trên GitHub.")
+                        except Exception as e:
+                            st.error(f"Không xóa được {fname}: {e}")
+
+                    if deleted_count:
+                        st.cache_data.clear()
+                        st.session_state.github_sync_error = ""
+                        st.rerun()
         else:
-            st.caption("Hiện chưa có file Excel lớp nào trong thư mục.")
+            st.caption("Không có file Excel nào trên GitHub.")
 
         st.markdown("---")
         st.markdown("### 🚧 TRẠNG THÁI TRA CỨU")
