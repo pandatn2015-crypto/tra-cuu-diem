@@ -7,6 +7,10 @@ import re
 import io
 import html
 import json
+import base64
+import urllib.request
+import urllib.error
+from urllib.parse import quote
 from difflib import SequenceMatcher
 
 # =====================================================
@@ -31,8 +35,173 @@ except Exception:
     ADMIN_PASSWORD = "admin123"
 
 
+def github_settings():
+    """Đọc cấu hình GitHub từ Streamlit secrets, không ghi token vào mã nguồn."""
+    try:
+        token = st.secrets["GITHUB_TOKEN"]
+        if not token:
+            return None
+        return {
+            "token": token,
+            "repo": st.secrets.get("GITHUB_REPO", "tranphuthcs0101-beep/tracuudiem"),
+            "branch": st.secrets.get("GITHUB_BRANCH", "main"),
+            "directory": st.secrets.get("GITHUB_DATA_DIR", "").strip("/"),
+        }
+    except Exception:
+        return None
+
+
+def github_request(method, api_path, payload=None):
+    """Gọi GitHub Contents API; trả về dữ liệu JSON hoặc phát sinh lỗi rõ ràng."""
+    config = github_settings()
+    if not config:
+        raise RuntimeError("Chưa cấu hình GITHUB_TOKEN trong Streamlit Secrets.")
+
+    encoded_path = quote(api_path.lstrip("/"), safe="/")
+    base_url = f"https://api.github.com/repos/{config['repo']}/contents/{encoded_path}"
+    sep = "&" if "?" in base_url else "?"
+    url = f"{base_url}{sep}ref={quote(config['branch'], safe='')}"
+
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        url, data=body, method=method,
+        headers={
+            "Authorization": f"Bearer {config['token']}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "Content-Type": "application/json",
+            "User-Agent": "Streamlit-Grade-Lookup-App",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=25) as response:
+            raw = response.read().decode("utf-8")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        try:
+            detail = json.loads(detail).get("message", detail)
+        except Exception:
+            pass
+        raise RuntimeError(f"GitHub trả lỗi {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Không kết nối được GitHub: {exc.reason}") from exc
+
+
+def _repo_relative_path(filename: str) -> str:
+    config = github_settings()
+    clean_name = filename.strip("/")
+    if config and config["directory"]:
+        return f"{config['directory']}/{clean_name}" if clean_name else config["directory"]
+    return clean_name
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def _cached_github_items(repo: str, branch: str, directory: str):
+    items = github_request("GET", directory) if directory else github_request("GET", "")
+    return [items] if isinstance(items, dict) else (items or [])
+
+
+def github_excel_files():
+    config = github_settings()
+    if not config:
+        raise RuntimeError("Chưa cấu hình GITHUB_TOKEN trong Streamlit Secrets.")
+    items = _cached_github_items(config["repo"], config["branch"], config["directory"])
+    return sorted(
+        item["name"] for item in items
+        if item.get("type") == "file"
+        and item.get("name", "").lower().endswith(".xlsx")
+        and not item.get("name", "").startswith(("~$", "ket_qua_"))
+    )
+
+
+def upload_excel_to_github(filename: str, file_bytes: bytes):
+    """Tải hoặc cập nhật file Excel lên đúng nhánh GitHub qua Contents API."""
+    config = github_settings()
+    if not config:
+        raise RuntimeError("Chưa cấu hình GITHUB_TOKEN trong Streamlit Secrets.")
+
+    safe_name = os.path.basename(filename).strip()
+    if safe_name != filename.strip() or not safe_name.lower().endswith(".xlsx") or safe_name.startswith("~$"):
+        raise RuntimeError("Tên file không hợp lệ.")
+
+    relative_path = _repo_relative_path(safe_name)
+    payload = {
+        "message": f"Upload/update {safe_name} via Streamlit admin",
+        "content": base64.b64encode(file_bytes).decode("ascii"),
+        "branch": config["branch"],
+    }
+
+    try:
+        current = github_request("GET", relative_path)
+        if isinstance(current, dict) and current.get("sha"):
+            payload["sha"] = current["sha"]
+    except RuntimeError as exc:
+        if "404" not in str(exc):
+            raise
+
+    github_request("PUT", relative_path, payload)
+    _cached_github_items.clear()
+
+
+def delete_excel_from_github(filename):
+    """Xóa file Excel trên đúng nhánh GitHub sau khi lấy SHA hiện tại."""
+    config = github_settings()
+    if not config:
+        raise RuntimeError("Chưa cấu hình GITHUB_TOKEN trong Streamlit Secrets.")
+    safe_name = os.path.basename(filename)
+    if safe_name != filename or not safe_name.lower().endswith(".xlsx"):
+        raise RuntimeError("Tên file không hợp lệ.")
+    relative_path = _repo_relative_path(safe_name)
+    current = github_request("GET", relative_path)
+    if isinstance(current, list) or not current.get("sha"):
+        raise RuntimeError("Không tìm thấy file hoặc không lấy được SHA của file trên GitHub.")
+    github_request("DELETE", relative_path, {
+        "message": f"Delete {safe_name} via Streamlit admin",
+        "sha": current["sha"],
+        "branch": config["branch"],
+    })
+    _cached_github_items.clear()
+
+
+def _load_status_from_github():
+    if not github_settings():
+        return None
+    try:
+        res = github_request("GET", _repo_relative_path("system_status.json"))
+        if isinstance(res, dict) and res.get("content"):
+            decoded = base64.b64decode(res["content"]).decode("utf-8")
+            data = json.loads(decoded)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _save_status_to_github(state_dict: dict):
+    config = github_settings()
+    if not config:
+        return
+    path = _repo_relative_path("system_status.json")
+    raw_bytes = json.dumps(state_dict, ensure_ascii=False, indent=2).encode("utf-8")
+    payload = {
+        "message": "Update system_status.json via Streamlit admin",
+        "content": base64.b64encode(raw_bytes).decode("ascii"),
+        "branch": config["branch"],
+    }
+    try:
+        current = github_request("GET", path)
+        if isinstance(current, dict) and current.get("sha"):
+            payload["sha"] = current["sha"]
+    except RuntimeError as exc:
+        if "404" not in str(exc):
+            raise
+    github_request("PUT", path, payload)
+
+
 def get_maintenance_status() -> dict:
-    """Đọc trạng thái đang cập nhật điểm từ file JSON để áp dụng cho mọi người dùng."""
+    """Đọc trạng thái đang cập nhật điểm (mặc định luôn mở: is_updating=False)."""
     default_state = {
         "is_updating": False,
         "message": "Hệ thống đang 'tút tát' lại bảng điểm cho thật mượt mà và chính xác. Quý phụ huynh và các em vui lòng đợi trong giây lát rồi bấm tra cứu lại nhé!"
@@ -41,24 +210,32 @@ def get_maintenance_status() -> dict:
         try:
             with open(STATUS_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-                default_state.update(data)
+                if isinstance(data, dict):
+                    default_state.update(data)
         except Exception:
             pass
+
+    gh_data = _load_status_from_github()
+    if gh_data:
+        default_state.update(gh_data)
+
+    default_state["is_updating"] = bool(default_state.get("is_updating", False))
     return default_state
 
 
 def save_maintenance_status(is_updating: bool, message: str):
-    """Lưu trạng thái cập nhật điểm vào file JSON."""
+    """Lưu trạng thái cập nhật điểm vào file JSON cục bộ và đồng bộ lên GitHub nếu có."""
+    payload = {"is_updating": bool(is_updating), "message": message.strip()}
     try:
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
-            json.dump(
-                {"is_updating": is_updating, "message": message.strip()},
-                f,
-                ensure_ascii=False,
-                indent=2
-            )
+            json.dump(payload, f, ensure_ascii=False, indent=2)
     except Exception as e:
         st.error(f"Lỗi khi lưu trạng thái hệ thống: {e}")
+
+    try:
+        _save_status_to_github(payload)
+    except Exception:
+        pass
 
 
 # =====================================================
@@ -347,7 +524,7 @@ DEFAULT_KNOWLEDGE = {
     "không tìm thấy học sinh": "Nếu hệ thống báo không tìm thấy: 1) Kiểm tra lại xem đã gõ đúng đủ 12 số chưa (không có dấu cách thừa). 2) Có thể dữ liệu lớp của bạn đang được giáo viên cập nhật lên hệ thống.",
     "điểm sai": "Nếu phát hiện điểm số trên hệ thống chưa chính xác so với bài kiểm tra thực tế, em hãy báo ngay cho **Giáo viên bộ môn** hoặc **Giáo viên chủ nhiệm** để đối chiếu sổ điểm gốc và chỉnh sửa.",
     "cách tính điểm trung bình": "Theo quy định Thông tư 22/2021/TT-BGDĐT, Điểm trung bình môn học kỳ (ĐTBmhk) được tính bằng: **(Tổng điểm ĐGTX + 2 × Điểm ĐGGK + 3 × Điểm ĐGCK) / (Số bài ĐGTX + 5)**.",
-    "địa chỉ trường": "Trường THCS Lý Tự Trọng tọa lạc tại Phường Long Hoa, Thị xã Hòa Thành, Tỉnh Tây Ninh.",
+    "địa chỉ trường": "Trường THCS Lý Tự Trọng tọa lạc tại Phường Long Hoa, Tỉnh Tây Ninh.",
     "tải bảng điểm": "Sau khi nhập Mã định danh và thấy bảng điểm hiện ra, bạn kéo xuống dưới cùng của phần kết quả và nhấn nút màu xanh **'⬇️ TẢI KẾT QUẢ HỌC TẬP EXCEL'**."
 }
 
@@ -573,7 +750,7 @@ def read_workbook(path: Path):
 # =====================================================
 
 status_data = get_maintenance_status()
-is_updating = status_data["is_updating"]
+is_updating = bool(status_data["is_updating"])
 updating_msg = status_data["message"]
 
 if "is_admin" not in st.session_state:
@@ -600,7 +777,7 @@ with st.sidebar:
         """
         <div style="text-align:center; padding:10px 0;">
             <div style="font-size:19px; font-weight:800; color:#174b85;">
-                THCS LÝ TỰ TRỌNG
+                THCS Lý Tự Trọng
             </div>
             <div style="font-size:14px; color:#64748b;">
                 PHƯỜNG LONG HOA
@@ -634,6 +811,7 @@ with st.sidebar:
 
         # 1. Nút đọc lại dữ liệu (Chỉ Admin thấy)
         if st.button("🔄 ĐỌC LẠI DỮ LIỆU", use_container_width=True):
+            _cached_github_items.clear()
             st.cache_data.clear()
             st.rerun()
 
@@ -665,8 +843,10 @@ with st.sidebar:
                         continue
 
                     try:
+                        file_bytes = bytes(up_file.getbuffer())
+                        upload_excel_to_github(safe_name, file_bytes)
                         with open(target_path, "wb") as f:
-                            f.write(up_file.getbuffer())
+                            f.write(file_bytes)
                         saved_count += 1
                     except Exception as e:
                         upload_errors.append(f"{safe_name}: {e}")
@@ -676,52 +856,66 @@ with st.sidebar:
 
                 if saved_count > 0:
                     st.cache_data.clear()
-                    st.toast(f"Đã tải lên {saved_count} file Excel!", icon="✅")
+                    st.toast(f"Đã tải lên {saved_count} file Excel lên GitHub!", icon="✅")
                     st.rerun()
 
         st.markdown("---")
         st.markdown("### 🗑️ XÓA NHANH FILE EXCEL LỚP")
 
-        current_excel_files = sorted(
-            p.name for p in ROOT.glob("*.xlsx")
-            if not p.name.startswith("~$")
-            and not p.name.startswith("ket_qua_")
-        )
+        try:
+            current_excel_files = github_excel_files()
+            github_list_error = None
+        except Exception as e:
+            current_excel_files = []
+            github_list_error = str(e)
 
-        if current_excel_files:
+        if github_list_error:
+            st.error(f"Không đọc được danh sách file trên GitHub: {github_list_error}")
+        elif current_excel_files:
             files_to_delete = st.multiselect(
-                "Chọn file cần xóa:",
+                "Chọn file cần xóa trên GitHub:",
                 options=current_excel_files,
                 key="admin_excel_delete_select"
             )
             confirm_delete = st.checkbox(
-                "Xác nhận xóa vĩnh viễn các file đã chọn",
+                "Tôi xác nhận xóa vĩnh viễn các file đã chọn khỏi GitHub",
                 key="admin_confirm_delete"
             )
 
-            if st.button("🗑️ XÓA FILE ĐÃ CHỌN", use_container_width=True):
+            if st.button("🗑️ XÓA FILE ĐÃ CHỌN TRÊN GITHUB", use_container_width=True):
                 if not files_to_delete:
                     st.warning("Bạn chưa chọn file nào để xóa.")
                 elif not confirm_delete:
                     st.warning("Vui lòng tích vào ô xác nhận trước khi xóa.")
                 else:
                     deleted_count = 0
+                    delete_errors = []
                     for fname in files_to_delete:
-                        target_path = (ROOT / os.path.basename(fname)).resolve()
-                        if target_path.parent == ROOT.resolve() and target_path.exists():
-                            target_path.unlink()
+                        try:
+                            delete_excel_from_github(fname)
+                            local_path = (ROOT / os.path.basename(fname)).resolve()
+                            if local_path.parent == ROOT.resolve() and local_path.exists():
+                                local_path.unlink()
                             deleted_count += 1
+                        except Exception as e:
+                            delete_errors.append(f"{fname}: {e}")
 
                     st.cache_data.clear()
-                    st.toast(f"Đã xóa {deleted_count} file Excel!", icon="🗑️")
-                    st.rerun()
+                    for err in delete_errors:
+                        st.error(err)
+                    if deleted_count:
+                        st.success(f"Đã xóa {deleted_count} file khỏi GitHub thành công. GitHub sẽ lưu một commit xóa file.")
+                    if not delete_errors:
+                        st.session_state.pop("admin_excel_delete_select", None)
+                        st.session_state.pop("admin_confirm_delete", None)
+                        st.rerun()
         else:
-            st.caption("Hiện chưa có file Excel lớp nào trong thư mục.")
+            st.caption("Không có file Excel lớp nào trong thư mục GitHub đã cấu hình.")
 
         st.markdown("---")
         st.markdown("### 🚧 TRẠNG THÁI TRA CỨU")
 
-        # 2. Chức năng bật/tắt thông báo đang cập nhật điểm
+        # 2. Chức năng bật/tắt thông báo đang cập nhật điểm (mặc định TẮT)
         new_updating_state = st.toggle(
             "Bật thông báo đang cập nhật điểm",
             value=is_updating,
@@ -789,15 +983,8 @@ if not no_files_mode:
                 st.warning(err)
 
 total_students = len(set(norm_id(x["Mã định danh"]) for x in records)) if records else 0
-show_updating_banner = is_updating or no_files_mode
-
-if no_files_mode and not is_updating:
-    effective_updating_msg = (
-        "Nhà trường đang chuẩn bị và cập nhật bảng điểm các lớp lên hệ thống. "
-        "Quý phụ huynh và các em vui lòng quay lại sau ít phút nhé!"
-    )
-else:
-    effective_updating_msg = updating_msg
+show_updating_banner = is_updating
+effective_updating_msg = updating_msg
 
 
 # =====================================================
@@ -808,7 +995,7 @@ st.markdown(
     """
     <div class="header-box">
         <h1>📘 TRA CỨU ĐIỂM HỌC SINH</h1>
-        <h1>TRƯỜNG THCS LÝ TỰ TRỌNG - PHƯỜNG LONG HOA</h1>
+        <h1>TRƯỜNG THCS Lý Tự Trọng - PHƯỜNG LONG HOA</h1>
     </div>
     """,
     unsafe_allow_html=True
@@ -879,16 +1066,16 @@ if show_updating_banner:
     )
 
     if st.session_state.is_admin:
-        if no_files_mode:
-            st.info("ℹ️ **Ghi chú dành cho Admin:** Hiện chưa có file Excel lớp nào trong thư mục nên hệ thống tự động hiển thị thông báo đang cập nhật điểm. Bạn hãy tải file Excel lên ở thanh bên trái để mở tra cứu.")
-        else:
-            st.info("ℹ️ **Ghi chú dành cho Admin:** Chế độ đang cập nhật điểm đang BẬT. Học sinh hiện chỉ thấy thông báo trên và tạm thời không tra cứu được điểm cho đến khi bạn tắt chế độ này ở thanh bên trái.")
+        st.info("ℹ️ **Ghi chú dành cho Admin:** Chế độ đang cập nhật điểm đang BẬT. Học sinh hiện chỉ thấy thông báo trên và tạm thời không tra cứu được điểm cho đến khi bạn tắt chế độ này ở thanh bên trái.")
 
 else:
     st.markdown(
         '<div class="section-title">🔎 TRA CỨU THÔNG TIN KẾT QUẢ HỌC TẬP CỦA HỌC SINH</div>',
         unsafe_allow_html=True
     )
+
+    if no_files_mode:
+        st.info("ℹ️ Hiện chưa có file Excel lớp nào trong thư mục. Nếu bạn là Admin, hãy tải file Excel lên ở thanh bên trái.")
 
     query = st.text_input(
         "Nhập Mã định danh Bộ GD&ĐT",
@@ -1135,7 +1322,7 @@ if len(st.session_state.ai_messages) > 1:
 st.markdown(
     """
     <div class="footer">
-        <b>TRƯỜNG THCS LÝ TỰ TRỌNG - PHƯỜNG LONG HOA</b>
+        <b>TRƯỜNG THCS Lý Tự Trọng - PHƯỜNG LONG HOA</b>
         <br>
         Hệ thống tra cứu kết quả học tập học sinh miễn phí, không thương mại
         <br>
