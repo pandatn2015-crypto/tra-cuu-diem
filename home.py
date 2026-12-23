@@ -36,7 +36,7 @@ except Exception:
 
 
 def github_settings():
-    """Đọc cấu hình GitHub từ Streamlit secrets, không ghi token vào mã nguồn."""
+    """Đọc cấu hình hệ thống từ Streamlit secrets, không ghi token vào mã nguồn."""
     try:
         token = st.secrets["GITHUB_TOKEN"]
         if not token:
@@ -155,7 +155,7 @@ def delete_excel_from_github(filename):
     relative_path = _repo_relative_path(safe_name)
     current = github_request("GET", relative_path)
     if isinstance(current, list) or not current.get("sha"):
-        raise RuntimeError("Không tìm thấy file hoặc không lấy được SHA của file trên GitHub.")
+        raise RuntimeError("Không tìm thấy file hoặc không lấy được SHA của file trên hệ thống.")
     github_request("DELETE", relative_path, {
         "message": f"Delete {safe_name} via Streamlit admin",
         "sha": current["sha"],
@@ -224,7 +224,7 @@ def get_maintenance_status() -> dict:
 
 
 def save_maintenance_status(is_updating: bool, message: str):
-    """Lưu trạng thái cập nhật điểm vào file JSON cục bộ và đồng bộ lên GitHub nếu có."""
+    """Lưu trạng thái cập nhật điểm vào file JSON cục bộ và đồng bộ lên hệ thống nếu có."""
     payload = {"is_updating": bool(is_updating), "message": message.strip()}
     try:
         with open(STATUS_FILE, "w", encoding="utf-8") as f:
@@ -856,7 +856,7 @@ with st.sidebar:
 
                 if saved_count > 0:
                     st.cache_data.clear()
-                    st.toast(f"Đã tải lên {saved_count} file Excel lên GitHub!", icon="✅")
+                    st.toast(f"Đã tải lên {saved_count} file Excel lên hệ thống!", icon="✅")
                     st.rerun()
 
         st.markdown("---")
@@ -870,10 +870,10 @@ with st.sidebar:
             github_list_error = str(e)
 
         if github_list_error:
-            st.error(f"Không đọc được danh sách file trên GitHub: {github_list_error}")
+            st.error(f"Không đọc được danh sách file trên hệ thống: {github_list_error}")
         elif current_excel_files:
             files_to_delete = st.multiselect(
-                "Chọn file cần xóa trên GitHub:",
+                "Chọn file cần xóa trên hệ thống:",
                 options=current_excel_files,
                 key="admin_excel_delete_select"
             )
@@ -882,7 +882,7 @@ with st.sidebar:
                 key="admin_confirm_delete"
             )
 
-            if st.button("🗑️ XÓA FILE ĐÃ CHỌN TRÊN GITHUB", use_container_width=True):
+            if st.button("🗑️ XÓA FILE ĐÃ CHỌN", use_container_width=True):
                 if not files_to_delete:
                     st.warning("Bạn chưa chọn file nào để xóa.")
                 elif not confirm_delete:
@@ -904,13 +904,13 @@ with st.sidebar:
                     for err in delete_errors:
                         st.error(err)
                     if deleted_count:
-                        st.success(f"Đã xóa {deleted_count} file khỏi GitHub thành công. GitHub sẽ lưu một commit xóa file.")
+                        st.success(f"Đã xóa {deleted_count} file khỏi hệ thống thành công. hệ thống sẽ lưu một commit xóa file.")
                     if not delete_errors:
                         st.session_state.pop("admin_excel_delete_select", None)
                         st.session_state.pop("admin_confirm_delete", None)
                         st.rerun()
         else:
-            st.caption("Không có file Excel lớp nào trong thư mục GitHub đã cấu hình.")
+            st.caption("Không có file Excel lớp nào trong thư mục hệ thống đã cấu hình.")
 
         st.markdown("---")
         st.markdown("### 🚧 TRẠNG THÁI TRA CỨU")
