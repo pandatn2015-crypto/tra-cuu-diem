@@ -878,7 +878,7 @@ with st.sidebar:
                 key="admin_excel_delete_select"
             )
             confirm_delete = st.checkbox(
-                "Tôi xác nhận xóa vĩnh viễn các file đã chọn khỏi GitHub",
+                "Tôi xác nhận xóa vĩnh viễn các file đã chọn",
                 key="admin_confirm_delete"
             )
 
