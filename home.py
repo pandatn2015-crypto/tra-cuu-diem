@@ -8,6 +8,8 @@ import io
 import html
 import json
 import base64
+import secrets
+import string
 import urllib.request
 import urllib.error
 from urllib.parse import quote
@@ -27,6 +29,7 @@ st.set_page_config(
 ROOT = Path(__file__).resolve().parent
 KNOWLEDGE_FILE = ROOT / "ai_knowledge.json"
 STATUS_FILE = ROOT / "system_status.json"
+ACCOUNTS_FILE = ROOT / "accounts.xlsx"
 
 # Mật khẩu Admin (Ưu tiên lấy từ st.secrets nếu deploy online, mặc định là "admin123")
 try:
@@ -112,6 +115,7 @@ def github_excel_files():
         if item.get("type") == "file"
         and item.get("name", "").lower().endswith(".xlsx")
         and not item.get("name", "").startswith(("~$", "ket_qua_"))
+        and item.get("name", "").casefold() != ACCOUNTS_FILE.name.casefold()
     )
 
 
@@ -480,7 +484,7 @@ section[data-testid="stSidebar"] {
 
 
 # =====================================================
-# HÀM XỬ LÝ DỮ LIỆU
+# HÀM XỬ LÝ DỮ LIỆU & TÀI KHOẢN EXCEL
 # =====================================================
 
 def norm(value):
@@ -505,6 +509,179 @@ def norm_id(value):
     return s
 
 
+def norm_account_key(value) -> str:
+    """Khóa tra cứu tài khoản: giữ nguyên dãy số (bỏ .0 nếu Excel ép số), không ép zfill."""
+    s = clean(value)
+    if re.fullmatch(r"\d+\.0", s):
+        s = s[:-2]
+    return re.sub(r"\s+", "", s).casefold()
+
+
+def generate_random_password(length: int = 8) -> str:
+    alphabet = string.ascii_letters + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(length))
+
+
+def _load_accounts_from_github():
+    if not github_settings():
+        return None
+    try:
+        res = github_request("GET", _repo_relative_path(ACCOUNTS_FILE.name))
+        if isinstance(res, dict) and res.get("content"):
+            return base64.b64decode(res["content"])
+    except Exception:
+        pass
+    return None
+
+
+def _save_accounts_to_github(file_bytes: bytes):
+    config = github_settings()
+    if not config:
+        return
+    path = _repo_relative_path(ACCOUNTS_FILE.name)
+    payload = {
+        "message": f"Update {ACCOUNTS_FILE.name} via Streamlit admin",
+        "content": base64.b64encode(file_bytes).decode("ascii"),
+        "branch": config["branch"],
+    }
+    try:
+        current = github_request("GET", path)
+        if isinstance(current, dict) and current.get("sha"):
+            payload["sha"] = current["sha"]
+    except RuntimeError as exc:
+        if "404" not in str(exc):
+            raise
+    github_request("PUT", path, payload)
+    _cached_github_items.clear()
+
+
+@st.cache_data(ttl=20, show_spinner=False)
+def load_accounts_dataframe(local_mtime: float, gh_enabled: bool):
+    """Đọc bảng tài khoản (STT, Mã lớp, Tài khoản, Họ tên, Trạng thái, Mật khẩu)."""
+    raw_bytes = None
+    if ACCOUNTS_FILE.exists():
+        raw_bytes = ACCOUNTS_FILE.read_bytes()
+    elif gh_enabled:
+        raw_bytes = _load_accounts_from_github()
+        if raw_bytes:
+            ACCOUNTS_FILE.write_bytes(raw_bytes)
+
+    if not raw_bytes:
+        return pd.DataFrame(columns=["STT", "Mã lớp", "Tài khoản", "Họ tên", "Trạng thái", "Mật khẩu"]), None
+
+    try:
+        xls = pd.ExcelFile(io.BytesIO(raw_bytes), engine="openpyxl")
+        first_sheet = xls.sheet_names[0]
+        df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=first_sheet, dtype=str, engine="openpyxl")
+        df = df.fillna("")
+        for col in df.columns:
+            df[col] = df[col].map(clean)
+        return df, None
+    except Exception as e:
+        return pd.DataFrame(columns=["STT", "Mã lớp", "Tài khoản", "Họ tên", "Trạng thái", "Mật khẩu"]), str(e)
+
+
+def _find_col(df: pd.DataFrame, candidates: list[str]):
+    norm_cols = {norm(c): c for c in df.columns}
+    for cand in candidates:
+        if norm(cand) in norm_cols:
+            return norm_cols[norm(cand)]
+    return None
+
+
+def build_accounts_map(df: pd.DataFrame) -> dict:
+    c_acc = _find_col(df, ["tài khoản", "tai khoan", "mã định danh", "username"])
+    c_pwd = _find_col(df, ["mật khẩu", "mat khau", "password"])
+    if not c_acc or not c_pwd:
+        return {}
+
+    c_stt = _find_col(df, ["stt"])
+    c_class = _find_col(df, ["mã lớp", "ma lop", "lớp", "lop"])
+    c_name = _find_col(df, ["họ tên", "ho ten", "họ và tên", "ho va ten"])
+    c_status = _find_col(df, ["trạng thái", "trang thai", "status"])
+
+    accounts = {}
+    for idx, row in df.iterrows():
+        raw_acc = clean(row.get(c_acc, ""))
+        key = norm_account_key(raw_acc)
+        if not key:
+            continue
+
+        status_raw = norm(row.get(c_status, "hoat_dong")) if c_status else "hoat_dong"
+        is_active = status_raw not in {"khoa", "khóa", "bi_khoa", "bị khóa", "locked", "inactive", "0", "false"}
+
+        accounts[key] = {
+            "row_index": idx,
+            "stt": clean(row.get(c_stt, "")) if c_stt else "",
+            "class_code": clean(row.get(c_class, "")) if c_class else "",
+            "account": raw_acc,
+            "name": clean(row.get(c_name, "")) if c_name else "",
+            "status": status_raw or "hoat_dong",
+            "is_active": is_active,
+            "password": clean(row.get(c_pwd, "")),
+        }
+    return accounts
+
+
+def update_account_in_excel(
+    account_key: str,
+    new_status: str | None = None,
+    new_password: str | None = None,
+) -> tuple[bool, str]:
+    """Cập nhật Trạng thái và/hoặc Mật khẩu trong accounts.xlsx, đồng bộ GitHub nếu có."""
+    gh_enabled = github_settings() is not None
+    local_mtime = ACCOUNTS_FILE.stat().st_mtime if ACCOUNTS_FILE.exists() else 0.0
+    df, err = load_accounts_dataframe(local_mtime, gh_enabled)
+    if err:
+        return False, f"Không đọc được {ACCOUNTS_FILE.name}: {err}"
+
+    c_acc = _find_col(df, ["tài khoản", "tai khoan", "mã định danh", "username"])
+    c_pwd = _find_col(df, ["mật khẩu", "mat khau", "password"])
+    if not c_acc or not c_pwd:
+        return False, "File accounts.xlsx thiếu cột Tài khoản hoặc Mật khẩu."
+
+    c_status = _find_col(df, ["trạng thái", "trang thai", "status"])
+    if not c_status:
+        df["Trạng thái"] = "hoat_dong"
+        c_status = "Trạng thái"
+
+    matched_rows = [
+        i for i, val in enumerate(df[c_acc].tolist())
+        if norm_account_key(val) == account_key
+    ]
+    if not matched_rows:
+        return False, f"Không tìm thấy tài khoản '{account_key}' trong {ACCOUNTS_FILE.name}."
+
+    for r_idx in matched_rows:
+        if new_status is not None:
+            df.at[r_idx, c_status] = new_status
+        if new_password is not None:
+            df.at[r_idx, c_pwd] = new_password
+
+    out = io.BytesIO()
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Accounts")
+        ws = writer.sheets["Accounts"]
+        # Giữ cột Tài khoản ở dạng Text để không mất số 0 đầu
+        acc_col_idx = list(df.columns).index(c_acc) + 1
+        for row_cells in ws.iter_rows(min_row=2, max_row=ws.max_row, min_col=acc_col_idx, max_col=acc_col_idx):
+            for cell in row_cells:
+                cell.number_format = "@"
+
+    file_bytes = out.getvalue()
+    ACCOUNTS_FILE.write_bytes(file_bytes)
+
+    if gh_enabled:
+        try:
+            _save_accounts_to_github(file_bytes)
+        except Exception as e:
+            load_accounts_dataframe.clear()
+            return True, f"Đã lưu cục bộ, nhưng đồng bộ GitHub lỗi: {e}"
+
+    load_accounts_dataframe.clear()
+    return True, "Đã cập nhật file accounts.xlsx thành công."
+
+
 # =====================================================
 # MODULE MINIAI
 # =====================================================
@@ -519,13 +696,13 @@ SENSITIVE_KEYWORDS = [
 DEFAULT_KNOWLEDGE = {
     "xin chào": "Xin chào! Tôi là Trợ lý ảo MiniAI của Trường THCS Lý Tự Trọng. Tôi có thể giúp gì cho bạn về việc tra cứu điểm số và thông tin học tập?",
     "hello": "Chào bạn! Bạn cần hỗ trợ tra cứu điểm hay hỏi thông tin gì về trường THCS Lý Tự Trọng?",
-    "cách tra cứu điểm": "Để tra cứu điểm, bạn nhập chính xác **Mã định danh Bộ GD&ĐT** (gồm 12 chữ số) vào ô tìm kiếm phía trên. Hệ thống sẽ hiển thị đầy đủ điểm các môn và cho phép tải file Excel.",
-    "quên mã định danh": "Nếu quên Mã định danh Bộ GD&ĐT, phụ huynh và học sinh vui lòng liên hệ trực tiếp **Giáo viên chủ nhiệm** hoặc **Văn phòng nhà trường** để được cấp lại.",
-    "không tìm thấy học sinh": "Nếu hệ thống báo không tìm thấy: 1) Kiểm tra lại xem đã gõ đúng đủ 12 số chưa (không có dấu cách thừa). 2) Có thể dữ liệu lớp của bạn đang được giáo viên cập nhật lên hệ thống.",
+    "cách tra cứu điểm": "Để tra cứu điểm, bạn đăng nhập bằng **Tài khoản (Mã định danh Bộ GD&ĐT)** và **Mật khẩu** được cấp. Sau khi đăng nhập thành công, hệ thống hiển thị đầy đủ điểm các môn và cho phép tải file Excel.",
+    "quên mã định danh": "Nếu quên Mã định danh Bộ GD&ĐT hoặc mật khẩu, phụ huynh và học sinh vui lòng liên hệ trực tiếp **Giáo viên chủ nhiệm** hoặc **Văn phòng nhà trường** để được cấp lại/reset.",
+    "không tìm thấy học sinh": "Nếu hệ thống báo không tìm thấy: 1) Kiểm tra lại tài khoản và mật khẩu. 2) Tài khoản có thể đang bị tạm khóa hoặc dữ liệu lớp chưa được cập nhật lên hệ thống.",
     "điểm sai": "Nếu phát hiện điểm số trên hệ thống chưa chính xác so với bài kiểm tra thực tế, em hãy báo ngay cho **Giáo viên bộ môn** hoặc **Giáo viên chủ nhiệm** để đối chiếu sổ điểm gốc và chỉnh sửa.",
     "cách tính điểm trung bình": "Theo quy định Thông tư 22/2021/TT-BGDĐT, Điểm trung bình môn học kỳ (ĐTBmhk) được tính bằng: **(Tổng điểm ĐGTX + 2 × Điểm ĐGGK + 3 × Điểm ĐGCK) / (Số bài ĐGTX + 5)**.",
     "địa chỉ trường": "Trường THCS Lý Tự Trọng tọa lạc tại Phường Long Hoa, Tỉnh Tây Ninh.",
-    "tải bảng điểm": "Sau khi nhập Mã định danh và thấy bảng điểm hiện ra, bạn kéo xuống dưới cùng của phần kết quả và nhấn nút màu xanh **'⬇️ TẢI KẾT QUẢ HỌC TẬP EXCEL'**."
+    "tải bảng điểm": "Sau khi đăng nhập và thấy bảng điểm hiện ra, bạn kéo xuống dưới cùng của phần kết quả và nhấn nút màu xanh **'⬇️ TẢI KẾT QUẢ HỌC TẬP EXCEL'**."
 }
 
 
@@ -609,7 +786,7 @@ def get_ai_response(user_input: str, current_matches=None, is_updating: bool = F
             if analysis:
                 return analysis
         else:
-            return "💡 Bạn hãy nhập **Mã định danh** ở khung tra cứu phía trên trước, sau đó hỏi lại để tôi phân tích bảng điểm nhé!"
+            return "💡 Bạn hãy **đăng nhập tài khoản & mật khẩu** ở khung tra cứu phía trên trước, sau đó hỏi lại để tôi phân tích bảng điểm nhé!"
 
     kb_mtime = KNOWLEDGE_FILE.stat().st_mtime if KNOWLEDGE_FILE.exists() else 0.0
     kb = load_ai_knowledge(kb_mtime)
@@ -637,7 +814,7 @@ def get_ai_response(user_input: str, current_matches=None, is_updating: bool = F
 
 
 # =====================================================
-# ĐỌC FILE EXCEL
+# ĐỌC FILE EXCEL ĐIỂM LỚP
 # =====================================================
 
 def read_workbook(path: Path):
@@ -746,15 +923,20 @@ def read_workbook(path: Path):
 
 
 # =====================================================
-# LẤY TRẠNG THÁI HỆ THỐNG HIỆN TẠI
+# LẤY TRẠNG THÁI HỆ THỐNG & TÀI KHOẢN
 # =====================================================
 
 status_data = get_maintenance_status()
 is_updating = bool(status_data["is_updating"])
 updating_msg = status_data["message"]
 
-if "is_admin" not in st.session_state:
-    st.session_state.is_admin = False
+st.session_state.setdefault("is_admin", False)
+st.session_state.setdefault("logged_in_account_key", "")
+
+gh_enabled = github_settings() is not None
+acc_mtime = ACCOUNTS_FILE.stat().st_mtime if ACCOUNTS_FILE.exists() else 0.0
+accounts_df, accounts_err = load_accounts_dataframe(acc_mtime, gh_enabled)
+accounts_map = build_accounts_map(accounts_df) if not accounts_err else {}
 
 
 # =====================================================
@@ -789,7 +971,6 @@ with st.sidebar:
 
     st.divider()
 
-    # Khu vực đăng nhập & quản trị dành riêng cho Admin
     if not st.session_state.is_admin:
         with st.expander("🔐 Quản trị viên (Admin)", expanded=False):
             with st.form("admin_login_form", clear_on_submit=True):
@@ -809,9 +990,9 @@ with st.sidebar:
         st.success("✅ Đã đăng nhập quyền Admin")
         st.markdown("### ⚙️ QUẢN LÝ DỮ LIỆU")
 
-        # 1. Nút đọc lại dữ liệu (Chỉ Admin thấy)
         if st.button("🔄 ĐỌC LẠI DỮ LIỆU", use_container_width=True):
             _cached_github_items.clear()
+            load_accounts_dataframe.clear()
             st.cache_data.clear()
             st.rerun()
 
@@ -904,7 +1085,7 @@ with st.sidebar:
                     for err in delete_errors:
                         st.error(err)
                     if deleted_count:
-                        st.success(f"Đã xóa {deleted_count} file khỏi hệ thống thành công. hệ thống sẽ lưu một commit xóa file.")
+                        st.success(f"Đã xóa {deleted_count} file khỏi hệ thống thành công.")
                     if not delete_errors:
                         st.session_state.pop("admin_excel_delete_select", None)
                         st.session_state.pop("admin_confirm_delete", None)
@@ -913,9 +1094,75 @@ with st.sidebar:
             st.caption("Không có file Excel lớp nào trong thư mục hệ thống đã cấu hình.")
 
         st.markdown("---")
+        st.markdown("### 👤 QUẢN LÝ TÀI KHOẢN (accounts.xlsx)")
+
+        acc_upload = st.file_uploader(
+            "Cập nhật file accounts.xlsx",
+            type=["xlsx"],
+            key="admin_accounts_uploader"
+        )
+        if acc_upload is not None and st.button("📥 Lưu accounts.xlsx", use_container_width=True):
+            raw_acc_bytes = bytes(acc_upload.getbuffer())
+            ACCOUNTS_FILE.write_bytes(raw_acc_bytes)
+            if gh_enabled:
+                try:
+                    _save_accounts_to_github(raw_acc_bytes)
+                except Exception as e:
+                    st.warning(f"Đã lưu local, lỗi đồng bộ GitHub: {e}")
+            load_accounts_dataframe.clear()
+            st.toast("Đã cập nhật file tài khoản!", icon="✅")
+            st.rerun()
+
+        if accounts_err:
+            st.error(f"Lỗi đọc accounts.xlsx: {accounts_err}")
+        elif accounts_map:
+            acc_options = sorted(accounts_map.keys())
+            selected_acc_key = st.selectbox(
+                "Chọn tài khoản (Mã định danh)",
+                options=acc_options,
+                format_func=lambda k: f"{accounts_map[k]['account']} - {accounts_map[k]['name']} ({accounts_map[k]['class_code']})"
+            )
+            acc_detail = accounts_map[selected_acc_key]
+            st.caption(f"Trạng thái hiện tại: **{acc_detail['status']}** | MK: `{acc_detail['password']}`")
+
+            b_lock, b_unlock = st.columns(2)
+            with b_lock:
+                if st.button("🔒 Tạm khóa", use_container_width=True):
+                    ok, msg = update_account_in_excel(selected_acc_key, new_status="khoa")
+                    if ok:
+                        if st.session_state["logged_in_account_key"] == selected_acc_key:
+                            st.session_state["logged_in_account_key"] = ""
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+            with b_unlock:
+                if st.button("🔓 Mở khóa", use_container_width=True):
+                    ok, msg = update_account_in_excel(selected_acc_key, new_status="hoat_dong")
+                    if ok:
+                        st.success(msg)
+                        st.rerun()
+                    else:
+                        st.error(msg)
+
+            custom_new_pwd = st.text_input(
+                "Mật khẩu reset (để trống = tự sinh 8 ký tự)",
+                key="admin_reset_pwd_input"
+            ).strip()
+            if st.button("🔁 Reset mật khẩu", use_container_width=True):
+                pwd_to_set = custom_new_pwd or generate_random_password(8)
+                ok, msg = update_account_in_excel(selected_acc_key, new_password=pwd_to_set)
+                if ok:
+                    st.success(f"{msg} Mật khẩu mới: `{pwd_to_set}`")
+                    st.rerun()
+                else:
+                    st.error(msg)
+        else:
+            st.caption("Chưa có dữ liệu trong accounts.xlsx.")
+
+        st.markdown("---")
         st.markdown("### 🚧 TRẠNG THÁI TRA CỨU")
 
-        # 2. Chức năng bật/tắt thông báo đang cập nhật điểm (mặc định TẮT)
         new_updating_state = st.toggle(
             "Bật thông báo đang cập nhật điểm",
             value=is_updating,
@@ -943,7 +1190,7 @@ with st.sidebar:
 
 
 # =====================================================
-# TẢI TOÀN BỘ DỮ LIỆU
+# TẢI TOÀN BỘ DỮ LIỆU ĐIỂM
 # =====================================================
 
 @st.cache_data(show_spinner=False)
@@ -962,8 +1209,8 @@ def load_all_data(file_paths, file_mtimes):
 
 files = sorted(
     p for p in ROOT.glob("*.xlsx")
-    if not p.name.startswith("~$")
-    and not p.name.startswith("ket_qua_")
+    if not p.name.startswith(("~$", "ket_qua_"))
+    and p.name.casefold() != ACCOUNTS_FILE.name.casefold()
 )
 
 no_files_mode = len(files) == 0
@@ -1048,7 +1295,7 @@ with col3:
 
 
 # =====================================================
-# KHU VỰC TRA CỨU (HOẶC THÔNG BÁO ĐANG CẬP NHẬT ĐIỂM)
+# KHU VỰC ĐĂNG NHẬP & TRA CỨU
 # =====================================================
 
 matches = []
@@ -1077,155 +1324,220 @@ else:
     if no_files_mode:
         st.info("ℹ️ Hiện chưa có file Excel lớp nào trong thư mục. Nếu bạn là Admin, hãy tải file Excel lên ở thanh bên trái.")
 
-    query = st.text_input(
-        "Nhập Mã định danh Bộ GD&ĐT",
-        placeholder="Ví dụ: 012345678901",
-        help="Nhập chính xác mã định danh của học sinh."
-    ).strip()
+    active_key = st.session_state["logged_in_account_key"]
+    # Nếu tài khoản vừa bị Admin khóa thì tự hủy phiên
+    if active_key and not st.session_state.is_admin:
+        acc_now = accounts_map.get(active_key)
+        if not acc_now or not acc_now["is_active"]:
+            st.session_state["logged_in_account_key"] = ""
+            active_key = ""
+            st.error("🔒 Tài khoản của bạn đã bị tạm khóa hoặc không còn hiệu lực.")
 
-    if query:
-        target_id = norm_id(query)
-        matches = [
-            r for r in records
-            if norm_id(r["Mã định danh"]) == target_id
-        ]
+    if not active_key and not st.session_state.is_admin:
+        if accounts_err:
+            st.error(f"❌ Không thể đọc file tài khoản: {accounts_err}")
+        elif not accounts_map:
+            st.warning("⚠️ Hệ thống chưa có dữ liệu tài khoản học sinh (`accounts.xlsx`). Vui lòng liên hệ nhà trường.")
 
-        if not matches:
-            st.error(
-                "❌ Không tìm thấy học sinh có mã định danh này. "
-                "Vui lòng kiểm tra lại thông tin."
-            )
-        else:
-            first = matches[0]
+        with st.form("student_login_form"):
+            c_acc, c_pwd = st.columns([2, 1.6])
+            with c_acc:
+                login_acc = st.text_input(
+                    "Tài khoản (Mã định danh Bộ GD&ĐT)",
+                    placeholder="Ví dụ: 7264766420",
+                    help="Nhập tài khoản được cấp trong file accounts.xlsx."
+                ).strip()
+            with c_pwd:
+                login_pwd = st.text_input(
+                    "Mật khẩu",
+                    type="password",
+                    placeholder="Nhập mật khẩu (phân biệt hoa/thường)",
+                    help="Nhập đúng mật khẩu được cấp."
+                ).strip()
+            submitted_login = st.form_submit_button("🔓 ĐĂNG NHẬP & TRA CỨU", use_container_width=True)
 
-            # ---------------------------------------------
-            # THÔNG TIN CÁ NHÂN
-            # ---------------------------------------------
-            st.markdown(
-                '<div class="section-title">👨‍🎓 THÔNG TIN HỌC SINH</div>',
-                unsafe_allow_html=True
-            )
+        if submitted_login:
+            key = norm_account_key(login_acc)
+            acc = accounts_map.get(key)
+            if not key or not acc:
+                st.error("❌ Tài khoản không tồn tại trong hệ thống.")
+            elif not acc["is_active"]:
+                st.error("🔒 Tài khoản này đang bị tạm khóa. Vui lòng liên hệ GVCN hoặc nhà trường.")
+            elif not login_pwd or login_pwd != acc["password"]:
+                st.error("❌ Mật khẩu không đúng. Vui lòng kiểm tra lại.")
+            else:
+                st.session_state["logged_in_account_key"] = key
+                st.rerun()
+    else:
+        top_left, top_right = st.columns([4, 1])
+        with top_left:
+            if st.session_state.is_admin:
+                admin_query = st.text_input(
+                    "Admin tra cứu nhanh Tài khoản (Mã định danh)",
+                    placeholder="Ví dụ: 7264766420",
+                    key="admin_quick_lookup"
+                ).strip()
+                target_key = norm_account_key(admin_query)
+            else:
+                target_key = active_key
+                info = accounts_map.get(target_key, {})
+                st.success(
+                    f"✅ Đã đăng nhập: **{info.get('name') or target_key}** "
+                    f"| Lớp: **{info.get('class_code') or '—'}** "
+                    f"| Tài khoản: **{info.get('account') or target_key}**"
+                )
+        with top_right:
+            if not st.session_state.is_admin and st.button("🚪 Đăng xuất", use_container_width=True):
+                st.session_state["logged_in_account_key"] = ""
+                st.rerun()
 
-            safe_name = html.escape(first["Họ và tên"] or "—")
+        if target_key:
+            candidates = {target_key, norm_id(target_key)}
+            if target_key.isdigit() and len(target_key) < 12:
+                candidates.add(target_key.zfill(12))
 
-            st.markdown(
-                f"""
-                <div class="student-card">
-                    <div class="student-label">HỌ VÀ TÊN HỌC SINH</div>
-                    <div class="student-name">{safe_name}</div>
-                </div>
-                """,
-                unsafe_allow_html=True
-            )
+            matches = [
+                r for r in records
+                if norm_account_key(r["Mã định danh"]) in candidates
+                or norm_id(r["Mã định danh"]) in candidates
+            ]
 
-            classes = ", ".join(sorted(set(r["Lớp"] for r in matches)))
+            if not matches:
+                st.error(
+                    "❌ Không tìm thấy bảng điểm tương ứng với tài khoản này. "
+                    "Vui lòng kiểm tra lại thông tin."
+                )
+            else:
+                first = matches[0]
 
-            c1, c2, c3 = st.columns(3)
+                # ---------------------------------------------
+                # THÔNG TIN CÁ NHÂN
+                # ---------------------------------------------
+                st.markdown(
+                    '<div class="section-title">👨‍🎓 THÔNG TIN HỌC SINH</div>',
+                    unsafe_allow_html=True
+                )
 
-            with c1:
+                safe_name = html.escape(first["Họ và tên"] or "—")
+
                 st.markdown(
                     f"""
-                    <div class="info-card">
-                        <div class="info-label">🏫 LỚP</div>
-                        <div class="info-value">{html.escape(classes or "—")}</div>
+                    <div class="student-card">
+                        <div class="student-label">HỌ VÀ TÊN HỌC SINH</div>
+                        <div class="student-name">{safe_name}</div>
                     </div>
                     """,
                     unsafe_allow_html=True
                 )
 
-            with c2:
+                classes = ", ".join(sorted(set(r["Lớp"] for r in matches)))
+
+                c1, c2, c3 = st.columns(3)
+
+                with c1:
+                    st.markdown(
+                        f"""
+                        <div class="info-card">
+                            <div class="info-label">🏫 LỚP</div>
+                            <div class="info-value">{html.escape(classes or "—")}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+
+                with c2:
+                    st.markdown(
+                        f"""
+                        <div class="info-card">
+                            <div class="info-label">🎂 NGÀY SINH</div>
+                            <div class="info-value">{html.escape(first["Ngày sinh"] or "—")}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+
+                with c3:
+                    st.markdown(
+                        f"""
+                        <div class="info-card">
+                            <div class="info-label">👤 GIỚI TÍNH</div>
+                            <div class="info-value">{html.escape(first["Giới tính"] or "—")}</div>
+                        </div>
+                        """,
+                        unsafe_allow_html=True
+                    )
+
+                # ---------------------------------------------
+                # ĐIỂM THEO TỪNG MÔN
+                # ---------------------------------------------
                 st.markdown(
-                    f"""
-                    <div class="info-card">
-                        <div class="info-label">🎂 NGÀY SINH</div>
-                        <div class="info-value">{html.escape(first["Ngày sinh"] or "—")}</div>
-                    </div>
-                    """,
+                    '<div class="section-title">📚 KẾT QUẢ HỌC TẬP</div>',
                     unsafe_allow_html=True
                 )
 
-            with c3:
+                st.caption(f"Tìm thấy {len(matches)} bảng điểm tương ứng với học sinh.")
+
+                for i, rec in enumerate(matches):
+                    subject = rec["Môn học"]
+                    class_name = rec["Lớp"]
+
+                    with st.expander(f"📖 {subject}  |  Lớp {class_name}", expanded=True):
+                        if rec["Điểm"]:
+                            score_items = []
+                            for k, v in rec["Điểm"].items():
+                                ten_cot = html.escape(str(k))
+                                gia_tri = html.escape(str(v))
+                                score_items.append(
+                                    f'<div class="score-item">'
+                                    f'<div class="score-label">{ten_cot}</div>'
+                                    f'<div class="score-value">{gia_tri}</div>'
+                                    f'</div>'
+                                )
+
+                            score_html = '<div class="score-grid">' + "".join(score_items) + '</div>'
+                            st.markdown(score_html, unsafe_allow_html=True)
+                        else:
+                            st.info("Chưa có dữ liệu điểm cho môn học này.")
+
+                # ---------------------------------------------
+                # XUẤT EXCEL
+                # ---------------------------------------------
                 st.markdown(
-                    f"""
-                    <div class="info-card">
-                        <div class="info-label">👤 GIỚI TÍNH</div>
-                        <div class="info-value">{html.escape(first["Giới tính"] or "—")}</div>
-                    </div>
-                    """,
+                    '<div class="section-title">📥 TẢI KẾT QUẢ HỌC TẬP</div>',
                     unsafe_allow_html=True
                 )
 
-            # ---------------------------------------------
-            # ĐIỂM THEO TỪNG MÔN
-            # ---------------------------------------------
-            st.markdown(
-                '<div class="section-title">📚 KẾT QUẢ HỌC TẬP</div>',
-                unsafe_allow_html=True
-            )
+                export_rows = []
+                for rec in matches:
+                    row = {
+                        "Mã định danh": rec["Mã định danh"],
+                        "Họ và tên": rec["Họ và tên"],
+                        "Lớp": rec["Lớp"],
+                        "Môn học": rec["Môn học"]
+                    }
+                    row.update(rec["Điểm"])
+                    export_rows.append(row)
 
-            st.caption(f"Tìm thấy {len(matches)} bảng điểm tương ứng với học sinh.")
+                out = io.BytesIO()
+                with pd.ExcelWriter(out, engine="openpyxl") as writer:
+                    pd.DataFrame(export_rows).to_excel(
+                        writer,
+                        index=False,
+                        sheet_name="KetQua"
+                    )
 
-            for i, rec in enumerate(matches):
-                subject = rec["Môn học"]
-                class_name = rec["Lớp"]
-
-                with st.expander(f"📖 {subject}  |  Lớp {class_name}", expanded=True):
-                    if rec["Điểm"]:
-                        score_items = []
-                        for k, v in rec["Điểm"].items():
-                            ten_cot = html.escape(str(k))
-                            gia_tri = html.escape(str(v))
-                            score_items.append(
-                                f'<div class="score-item">'
-                                f'<div class="score-label">{ten_cot}</div>'
-                                f'<div class="score-value">{gia_tri}</div>'
-                                f'</div>'
-                            )
-
-                        score_html = '<div class="score-grid">' + "".join(score_items) + '</div>'
-                        st.markdown(score_html, unsafe_allow_html=True)
-                    else:
-                        st.info("Chưa có dữ liệu điểm cho môn học này.")
-
-            # ---------------------------------------------
-            # XUẤT EXCEL
-            # ---------------------------------------------
-            st.markdown(
-                '<div class="section-title">📥 TẢI KẾT QUẢ HỌC TẬP</div>',
-                unsafe_allow_html=True
-            )
-
-            export_rows = []
-            for rec in matches:
-                row = {
-                    "Mã định danh": rec["Mã định danh"],
-                    "Họ và tên": rec["Họ và tên"],
-                    "Lớp": rec["Lớp"],
-                    "Môn học": rec["Môn học"]
-                }
-                row.update(rec["Điểm"])
-                export_rows.append(row)
-
-            out = io.BytesIO()
-            with pd.ExcelWriter(out, engine="openpyxl") as writer:
-                pd.DataFrame(export_rows).to_excel(
-                    writer,
-                    index=False,
-                    sheet_name="KetQua"
+                st.download_button(
+                    label="⬇️ TẢI KẾT QUẢ HỌC TẬP EXCEL",
+                    data=out.getvalue(),
+                    file_name=f"ket_qua_{clean(target_key)}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True
                 )
 
-            st.download_button(
-                label="⬇️ TẢI KẾT QUẢ HỌC TẬP EXCEL",
-                data=out.getvalue(),
-                file_name=f"ket_qua_{clean(query)}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                use_container_width=True
-            )
-
-            st.success(
-                "Tra cứu thành công! "
-                "Bạn có thể tải kết quả học tập về máy tính."
-            )
+                st.success(
+                    "Tra cứu thành công! "
+                    "Bạn có thể tải kết quả học tập về máy tính."
+                )
 
 
 # =====================================================
